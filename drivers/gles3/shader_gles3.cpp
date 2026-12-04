@@ -706,15 +706,13 @@ void ShaderGLES3::_initialize_version(Version *p_version) {
 	if (use_cache && _load_from_cache(p_version)) {
 		return;
 	}
+	// Nothing is compiled here: _version_bind_shader() compiles each variant and specialization
+	// the first time it is drawn with (and adds it to the cache). Compiling every variant at the
+	// default specialization up front only served as a fallback for asynchronous compilation,
+	// which is not implemented, and a material rarely draws with exactly those switches.
 	p_version->variants.reserve(variant_count);
 	for (int i = 0; i < variant_count; i++) {
 		p_version->variants.push_back(AHashMap<uint64_t, Version::Specialization>());
-		Version::Specialization spec;
-		_compile_specialization(spec, i, p_version, specialization_default_mask);
-		p_version->variants[i].insert(specialization_default_mask, spec);
-	}
-	if (use_cache) {
-		_save_to_cache(p_version);
 	}
 }
 
