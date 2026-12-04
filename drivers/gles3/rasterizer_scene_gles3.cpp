@@ -4488,6 +4488,17 @@ bool RasterizerSceneGLES3::free(RID p_rid) {
 	} else if (sky_owner.owns(p_rid)) {
 		Sky *sky = sky_owner.get_or_null(p_rid);
 		ERR_FAIL_NULL_V(sky, false);
+		if (sky->dirty) {
+			// Unlink it from the skies waiting for _update_dirty_skys(), which would otherwise read
+			// the freed slot (and, once a new sky reuses it, lose every sky queued after it).
+			Sky **link = &dirty_sky_list;
+			while (*link && *link != sky) {
+				link = &(*link)->dirty_list;
+			}
+			if (*link) {
+				*link = sky->dirty_list;
+			}
+		}
 		_free_sky_data(sky);
 		sky_owner.free(p_rid);
 	} else if (GLES3::LightStorage::get_singleton()->owns_light_instance(p_rid)) {
