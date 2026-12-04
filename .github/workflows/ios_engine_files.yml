@@ -1,0 +1,112 @@
+name: 📦 iOS engine files
+on:
+  push:
+    branches: ["*-gles3-fixes"]
+  workflow_dispatch:
+
+# Builds the iOS engine libraries (C#/.NET, arm64 devices, release and debug: libgodot and the
+# camera module's libgodot_camera) from this branch and puts them into the official iOS export
+# template (ios.zip) of the same Godot version, in place of the official device libraries. The
+# rest of ios.zip (Xcode project, simulator libraries, MoltenVK) stays official.
+
+concurrency:
+  group: ${{ github.workflow }}|${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: macos-26
+    timeout-minutes: 240
+    strategy:
+      matrix:
+        target: [template_release, template_debug]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Compilation (arm64, C#)
+        run: |
+          scons platform=ios target=${{ matrix.target }} arch=arm64 module_mono_enabled=yes production=yes -j$(sysctl -n hw.ncpu)
+          ls -l bin/
+
+      - name: Collect the libraries
+        run: |
+          mkdir out
+          for lib in libgodot libgodot_camera; do
+            for f in bin/$lib.ios.${{ matrix.target }}.arm64*.a; do
+              case "$f" in *simulator*) continue ;; esac
+              cp "$f" out/$lib.ios.${{ matrix.target }}.arm64.a
+            done
+            test -s out/$lib.ios.${{ matrix.target }}.arm64.a
+          done
+          ls -l out/
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: lib-${{ matrix.target }}
+          path: out/
+          retention-days: 30
+
+  package:
+    name: Package ios.zip
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download the libraries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: lib-*
+          path: libs
+          merge-multiple: true
+
+      - name: Download the official iOS template
+        run: |
+          VER=$(python3 -c "import version as v; print('%d.%d%s-%s' % (v.major, v.minor, '.%d' % v.patch if v.patch else '', v.status))")
+          echo "Godot $VER"
+          curl -fsSL -o templates.tpz "https://github.com/godotengine/godot-builds/releases/download/$VER/Godot_v${VER}_mono_export_templates.tpz"
+          unzip -p templates.tpz templates/ios.zip > ios.official.zip
+          rm templates.tpz
+          ls -l ios.official.zip libs/
+
+      - name: Replace the device libraries
+        run: |
+          python3 - <<'EOF'
+          import zipfile
+          libs = {}
+          for lib in ("libgodot", "libgodot_camera"):
+              for target in ("release", "debug"):
+                  libs["%s.ios.%s.xcframework/ios-arm64/%s.a" % (lib, target, lib)] = "libs/%s.ios.template_%s.arm64.a" % (lib, target)
+          replaced = set()
+          with zipfile.ZipFile("ios.official.zip") as src, zipfile.ZipFile("ios.zip", "w") as dst:
+              for info in src.infolist():
+                  key = next((k for k in libs if info.filename.endswith(k)), None)
+                  data = open(libs[key], "rb").read() if key else src.read(info)
+                  if key:
+                      replaced.add(key)
+                      print("%s: %d -> %d bytes" % (info.filename, info.file_size, len(data)))
+                  dst.writestr(info, data)
+          missing = set(libs) - replaced
+          if missing:
+              raise SystemExit("Not in the official ios.zip: %s" % ", ".join(sorted(missing)))
+          EOF
+          sha256sum ios.zip | tee ios.zip.sha256
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-engine
+          path: |
+            ios.zip
+            ios.zip.sha256
+          retention-days: 30
