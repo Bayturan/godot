@@ -1,0 +1,119 @@
+name: 📦 Android engine files
+on:
+  push:
+    branches: ["*-gles3-fixes"]
+  workflow_dispatch:
+
+# Builds the Android engine library (C#/.NET, arm64, release and debug) from this branch and puts
+# it into the official godot-lib .aar files of the same Godot version, in place of the official
+# arm64 library. The Java side and libc++_shared stay official. The other architectures are left
+# out, so the .aar files are arm64 only.
+
+concurrency:
+  group: ${{ github.workflow }}|${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      matrix:
+        target: [template_release, template_debug]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Download Swappy
+        run: python ./misc/scripts/install_swappy_android.py
+
+      # SCons installs the Android NDK version it needs with the runner's sdkmanager.
+      - name: Compilation (arm64, C#)
+        run: |
+          scons platform=android target=${{ matrix.target }} arch=arm64 module_mono_enabled=yes production=yes -j$(nproc)
+
+      - name: Collect the library
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir out
+          cp "platform/android/java/lib/libs/${TARGET#template_}/arm64-v8a/libgodot_android.so" "out/libgodot_android.$TARGET.arm64.so"
+          ls -l out/
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-lib-${{ matrix.target }}
+          path: out/
+          retention-days: 30
+
+  package:
+    name: Package the .aar files
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download the libraries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: android-lib-*
+          path: libs
+          merge-multiple: true
+
+      - name: Download the official Android template
+        run: |
+          VER=$(python3 -c "import version as v; print('%d.%d%s-%s' % (v.major, v.minor, '.%d' % v.patch if v.patch else '', v.status))")
+          echo "Godot $VER"
+          curl -fsSL -o templates.tpz "https://github.com/godotengine/godot-builds/releases/download/$VER/Godot_v${VER}_mono_export_templates.tpz"
+          unzip -p templates.tpz templates/android_source.zip > android_source.zip
+          rm templates.tpz
+          ls -l android_source.zip libs/
+
+      - name: Replace the arm64 library
+        run: |
+          mkdir out
+          python3 - <<'EOF'
+          import hashlib, io, zipfile
+          ARCH = "arm64-v8a"
+          sums = []
+          with zipfile.ZipFile("android_source.zip") as template:
+              for target in ("release", "debug"):
+                  name = "godot-lib.template_%s.aar" % target
+                  engine = open("libs/libgodot_android.template_%s.arm64.so" % target, "rb").read()
+                  out = io.BytesIO()
+                  replaced = False
+                  with zipfile.ZipFile(io.BytesIO(template.read("libs/%s/%s" % (target, name)))) as src, zipfile.ZipFile(out, "w") as dst:
+                      for info in src.infolist():
+                          if info.filename.startswith("jni/") and info.filename != "jni/" and not info.filename.startswith("jni/%s/" % ARCH):
+                              continue
+                          data = src.read(info)
+                          if info.filename == "jni/%s/libgodot_android.so" % ARCH:
+                              print("%s %s: %d -> %d bytes" % (name, info.filename, info.file_size, len(engine)))
+                              data = engine
+                              replaced = True
+                          dst.writestr(info, data)
+                  if not replaced:
+                      raise SystemExit("No jni/%s/libgodot_android.so in the official %s" % (ARCH, name))
+                  data = out.getvalue()
+                  open("out/" + name, "wb").write(data)
+                  sums.append("%s  %s\n" % (hashlib.sha256(data).hexdigest(), name))
+          open("out/SHA256SUMS", "w").write("".join(sums))
+          EOF
+          ls -l out/
+          cat out/SHA256SUMS
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-engine
+          path: out/
+          retention-days: 30

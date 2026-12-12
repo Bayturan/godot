@@ -1,0 +1,63 @@
+name: 📦 Linux editor (C#)
+on:
+  push:
+    branches: ["*-gles3-fixes"]
+  workflow_dispatch:
+
+# Builds the Linux editor (C#/.NET, x86_64) from this branch with the release build options
+# (production=yes) and packs it with the GodotSharp folder of the official C# editor of the same
+# Godot version: this branch does not change the C# API.
+
+concurrency:
+  group: ${{ github.workflow }}|${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and package
+    # One LTS before latest, as Godot's own Linux builds, so the editor runs on older systems too.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install libwayland-bin
+
+      - name: Setup Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Download AccessKit
+        run: python ./misc/scripts/install_accesskit.py
+
+      - name: Compilation (x86_64, C#)
+        run: |
+          scons platform=linuxbsd target=editor arch=x86_64 module_mono_enabled=yes production=yes -j$(nproc)
+          ls -l bin/
+
+      - name: Package with the official GodotSharp
+        run: |
+          VER=$(python3 -c "import version as v; print('%d.%d%s-%s' % (v.major, v.minor, '.%d' % v.patch if v.patch else '', v.status))")
+          echo "Godot $VER"
+          curl -fsSL -o official.zip "https://github.com/godotengine/godot-builds/releases/download/$VER/Godot_v${VER}_mono_linux_x86_64.zip"
+          unzip -q official.zip -d official
+          NAME="Godot_v${GITHUB_REF_NAME}_mono_linux_x86_64"
+          mkdir "$NAME"
+          cp bin/godot.linuxbsd.editor.x86_64.mono "$NAME/"
+          mv official/*/GodotSharp "$NAME/"
+          zip -qr --symlinks "$NAME.zip" "$NAME"
+          sha256sum "$NAME.zip" | tee "$NAME.zip.sha256"
+          ls -l "$NAME.zip"
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-editor
+          path: |
+            Godot_v*_mono_linux_x86_64.zip
+            Godot_v*_mono_linux_x86_64.zip.sha256
+          retention-days: 30
